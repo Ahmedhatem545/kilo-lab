@@ -1,0 +1,445 @@
+/*** includes ***/
+
+// macros used by the header file to decide what feature to expose
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
+#define _GNU_SOURCE
+
+#include <asm-generic/ioctls.h>
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/types.h>
+#include <termios.h>
+#include <unistd.h>
+/*** defines ****/
+#define KILO_VERSION "0.0.1"
+#define CTRL_KEY(k) ((k) & 0x1f)
+
+// enum that define speicial keys
+enum editorKey {
+  ARROW_LEFT = 1000,
+  ARROW_RIGHT,
+  ARROW_UP,
+  ARROW_DOWN,
+  DEL_KEY,
+  HOME_KEY,
+  END_KEY,
+  PAGE_UP,
+  PAGE_DOWN
+
+};
+/*** data ***/
+
+// editor row
+typedef struct erow {
+  int size;
+  char *chars;
+} erow;
+
+// struct used for configuring the editor
+struct editorConfig {
+  int cx, cy;
+  int rowoff;
+  int coloff;
+  int screenrows;
+  int screencols;
+  erow *row;
+  int numrows;
+  struct termios orig_termios;
+};
+
+// a glopal instance of the editor config struct
+struct editorConfig E;
+
+/*** terminal ****/
+
+// error messages
+void die(char *s) {
+  perror(s);
+  exit(1);
+}
+
+void disableRawMode() {
+  // reset the terminal to cannonical mode.
+  if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &E.orig_termios) == -1)
+    die("tcsetattr");
+}
+
+void enableRawMode() {
+
+  // reset terminal mode on exiting the program.
+  if (tcgetattr(STDIN_FILENO, &E.orig_termios) == -1)
+    die("tcgetattr");
+  atexit(disableRawMode);
+  // make a copy of orig_termios.
+  struct termios raw = E.orig_termios;
+
+  // editt the new made copy tor remove some flags.
+  raw.c_iflag &= ~(ICRNL | IXON | BRKINT | INPCK | ISTRIP);
+  raw.c_oflag &= ~(OPOST);
+  raw.c_cflag |= (CS8);
+  raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
+  raw.c_cc[VMIN] = 0;
+  raw.c_cc[VTIME] = 1;
+
+  // set the new edited attribute.
+  if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1)
+    die("tcsetattr");
+}
+
+// handle reading keys form the keyboard
+int editorReadKey() {
+  int nread;
+  char c;
+  // error handling if a sys call fails
+  while ((nread = read(STDIN_FILENO, &c, 1)) != 1) {
+    if (nread == -1 && errno != EAGAIN)
+      die("read");
+  }
+  // if char is an escape sequence
+  if (c == '\x1b') {
+    char seq[3];
+    // read the first two letters and return an escape sequence if if failed
+    if (read(STDIN_FILENO, &seq[0], 1) != 1)
+      return '\x1b';
+    if (read(STDIN_FILENO, &seq[1], 1) != 1)
+      return '\x1b';
+    // if the first char in the sequence is '['
+    if (seq[0] == '[') {
+      // if the second char in the sequence a number between 0 and 9
+      if (seq[1] >= '0' && seq[1] <= '9') {
+        // read the third char
+        if (read(STDIN_FILENO, &seq[2], 1) != 1)
+          return '\x1b';
+        // if its '~' run handle special keys
+        if (seq[2] == '~') {
+          switch (seq[1]) {
+          case '1':
+            return HOME_KEY;
+          case '3':
+            return DEL_KEY;
+          case '4':
+            return END_KEY;
+          case '5':
+            return PAGE_UP;
+          case '6':
+            return PAGE_DOWN;
+          case '7':
+            return HOME_KEY;
+          case '8':
+            return END_KEY;
+          }
+        }
+      } else {
+        // handle arrow keys and special keys for other terminals
+        switch (seq[1]) {
+        case 'A':
+          return ARROW_UP;
+        case 'B':
+          return ARROW_DOWN;
+        case 'C':
+          return ARROW_RIGHT;
+        case 'D':
+          return ARROW_LEFT;
+        case 'H':
+          return HOME_KEY;
+        case 'F':
+          return END_KEY;
+        }
+      }
+
+    }
+    // handle special keys for other terminals
+    else if (seq[0] == 'O') {
+      switch (seq[1]) {
+      case 'H':
+        return HOME_KEY;
+      case 'F':
+        return END_KEY;
+      }
+    }
+    // if it fails return esc sequence
+    return '\x1b';
+  } else {
+    // else return the character
+    return c;
+  }
+}
+
+int getCursorPosition(int *rows, int *cols) {
+  char buf[32];
+  unsigned int i = 0;
+  // asks the terminal where is the cursor right now
+  if (write(STDOUT_FILENO, "\x1b[6n", 4) != 4)
+    return -1;
+  // recieve the reply form the terminal
+  while (i < sizeof(buf) - 1) {
+    if (read(STDIN_FILENO, &buf[i], 1) != 1)
+      break;
+    if (buf[i] == 'R')
+      break;
+    i++;
+  }
+  // turn the last char in the buffer to a c string
+  buf[i] = '\0';
+  // if its not an escape sequence or a bracket return
+  if (buf[0] != '\x1b' || buf[1] != '[')
+    return -1;
+  // start reading from buf [ 2 ] until it reads to deicmals and put it directly
+  // in rows and cols
+  if (sscanf(&buf[2], "%d;%d", rows, cols) != 2)
+    return -1;
+  return 0;
+}
+
+int getWindowSize(int *rows, int *cols) {
+  struct winsize ws;
+  // get window size using ioctl if it fails doo it manually by moving the
+  // cursor to the end of the screen
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == -1 || ws.ws_col == 0) {
+    if (write(STDOUT_FILENO, "\x1b[999C\x1b[999B", 12) != 12)
+      return -1;
+    // return the cursor position which would be the size of the screen
+    return getCursorPosition(rows, cols);
+
+  } else {
+    *cols = ws.ws_col;
+    *rows = ws.ws_row;
+    return 0;
+  }
+}
+/*** row operations ***/
+
+void editorAppendRow(char *s, size_t len) {
+  E.row = realloc(E.row, sizeof(erow) * (E.numrows + 1));
+  int at = E.numrows;
+  E.row[at].size = len;
+  E.row[at].chars = malloc(len + 1);
+  memcpy(E.row[at].chars, s, len);
+  E.row[at].chars[len] = '\0';
+  E.numrows++;
+}
+
+/*** file i/o ***/
+
+void editorOpen(char *filename) {
+  // open a file in read mode
+  FILE *fp = fopen(filename, "r");
+  // if it fails to open show error message
+  if (!fp)
+    die("fopen");
+  // make a null pointer for the line
+  char *line = NULL;
+  size_t linecap = 0;
+  ssize_t linelen;
+  // get the length of the line and put it in linelen
+  while ((linelen = getline(&line, &linecap, fp)) != -1) {
+    // if get line didnt fail or its not the end of file
+    // while linelen is more than 0 and remove escape sequence from the count
+    while (linelen > 0 &&
+           (line[linelen - 1] == '\n' || line[linelen - 1] == '\r'))
+      linelen--;
+
+    editorAppendRow(line, linelen);
+  }
+  // deallocate the memory of line
+  free(line);
+  fclose(fp);
+}
+
+/*** append buffer ***/
+struct abuf {
+  char *b;
+  int len;
+};
+#define ABUF_INIT {NULL, 0}
+
+void abAppend(struct abuf *ab, const char *s, int len) {
+  // allocate new memory based on the size of the existing buffer plus the size
+  // of the new string
+  char *new = realloc(ab->b, ab->len + len);
+
+  if (new == NULL)
+    return;
+  // copy the bytes from s pointer to the adderss at the end of the current
+  // buffr
+  memcpy(&new[ab->len], s, len);
+  // copy the new pointer
+  ab->b = new;
+  // increase the length of the buffer
+  ab->len += len;
+}
+
+// free the memory used by the buffer
+void abFree(struct abuf *ab) { free(ab->b); }
+
+/*** output ***/
+
+void editorScroll() {
+  if (E.cy < E.rowoff) {
+    E.rowoff = E.cy;
+  }
+  if (E.cy >= E.rowoff + E.screenrows) {
+    E.rowoff = E.cy - E.screenrows + 1;
+  }
+
+  if (E.cx < E.coloff) {
+    E.coloff = E.cx;
+  }
+  if (E.cx >= E.rowoff) {
+    E.coloff = E.cx - E.screencols + 1;
+  }
+}
+
+void editorDrawRows(struct abuf *ab) {
+  int y;
+  for (y = 0; y < E.screenrows; y++) {
+    int filerow = y + E.rowoff;
+    if (filerow >= E.numrows) {
+      if (E.numrows == 0 && y == E.screenrows / 3) {
+        char welcome[80];
+        int welcomelen = snprintf(welcome, sizeof(welcome),
+                                  "Kilo editor -- version %s", KILO_VERSION);
+        if (welcomelen > E.screencols)
+          welcomelen = E.screencols;
+        int padding = (E.screencols - welcomelen) / 2;
+        if (padding) {
+          abAppend(ab, "~", 1);
+          padding--;
+        }
+        while (padding--)
+          abAppend(ab, " ", 1);
+        abAppend(ab, welcome, welcomelen);
+      } else {
+        abAppend(ab, "~", 1);
+      }
+    } else {
+      int len = E.row[filerow].size - E.coloff;
+      if (len < 0)
+        len = 0;
+      if (len > E.screencols)
+        len = E.screencols;
+      abAppend(ab, &E.row[filerow].chars[E.coloff], len);
+    }
+    abAppend(ab, "\x1b[K", 3);
+    if (y < E.screenrows - 1) {
+      abAppend(ab, "\r\n", 2);
+    }
+  }
+}
+void editorRefreshScreen() {
+  editorScroll();
+
+  struct abuf ab = ABUF_INIT;
+  abAppend(&ab, "\x1b[?25l", 6);
+
+  abAppend(&ab, "\x1b[H", 3);
+  editorDrawRows(&ab);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "\x1b[%d;%dH", (E.cy - E.rowoff) + 1,
+           (E.cx - E.coloff) + 1);
+  abAppend(&ab, buf, strlen(buf));
+  abAppend(&ab, "\x1b[?25h", 6);
+  write(STDOUT_FILENO, ab.b, ab.len);
+  abFree(&ab);
+}
+/*** input ***/
+
+void editorMoveCursor(int key) {
+  erow *row = (E.cy >= E.numrows) ? NULL : &E.row[E.cy];
+  switch (key) {
+  case ARROW_LEFT:
+    if (E.cx != 0) {
+      E.cx--;
+    }
+    else if (E.cy>0){
+       E.cy -- ;
+       E.cx=E.row[E.cy].size;
+    }
+    break;
+  case ARROW_RIGHT:
+    if (row && E.cx < row->size) {
+      E.cx++;
+    }
+
+    break;
+  case ARROW_UP:
+    if (E.cy != 0) {
+      E.cy--;
+    }
+    break;
+  case ARROW_DOWN:
+    if (E.cy < E.numrows) {
+      E.cy++;
+    }
+    break;
+  }
+
+  row =(E.cy>=E.numrows) ? NULL : &E.row[E.cy];
+  int rowlen = row ? row->size : 0;
+  if(E.cx>rowlen){
+     E.cx=rowlen;
+  }
+}
+
+void editorProcessKeyPress() {
+  int c = editorReadKey();
+  switch (c) {
+  case CTRL_KEY('q'):
+    write(STDOUT_FILENO, "\x1b[2J", 4);
+    write(STDOUT_FILENO, "\x1b[H", 3);
+
+    exit(0);
+    break;
+  case HOME_KEY:
+    E.cx = 0;
+    break;
+  case END_KEY:
+    E.cx = E.screencols - 1;
+    break;
+  case PAGE_UP:
+  case PAGE_DOWN: {
+    int times = E.screenrows;
+    while (times--)
+      editorMoveCursor(c == PAGE_UP ? ARROW_UP : ARROW_DOWN);
+
+  } break;
+  case ARROW_UP:
+  case ARROW_DOWN:
+  case ARROW_LEFT:
+  case ARROW_RIGHT:
+    editorMoveCursor(c);
+    break;
+  }
+}
+
+/*** init ***/
+void initEditor() {
+  E.cx = 0;
+  E.cy = 0;
+  E.numrows = 0;
+  E.rowoff = 0;
+  E.coloff = 0;
+  E.row = NULL;
+  if (getWindowSize(&E.screenrows, &E.screencols) == -1)
+    die("getWindowSize");
+}
+int main(int argc, char *argv[]) {
+
+  enableRawMode();
+  initEditor();
+  if (argc >= 2) {
+    editorOpen(argv[1]);
+  }
+
+  // print input to the terminal and quits if 'q' is pressed.
+  while (1) {
+    editorRefreshScreen();
+    editorProcessKeyPress();
+  }
+  return 1;
+}
